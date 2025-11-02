@@ -1,0 +1,408 @@
+import os
+import csv
+import time
+import schedule
+from datetime import datetime
+import pandas as pd
+import matplotlib.pyplot as plt
+from selenium import webdriver
+from selenium.webdriver.common.by import By
+from selenium.webdriver.chrome.service import Service
+from selenium.webdriver.chrome.options import Options
+from selenium.webdriver.support.ui import WebDriverWait
+from selenium.webdriver.support import expected_conditions as EC
+from selenium.common.exceptions import TimeoutException, WebDriverException
+from bs4 import BeautifulSoup
+import re
+import numpy as np
+
+# Configuration
+CHROME_DRIVER_PATH = None
+HEADLESS_MODE = True
+SELENIUM_TIMEOUT = 10
+CSV_FILE = 'imdb_top250_history.csv'
+VISUALIZATION_DIR = 'visualizations'
+
+
+def setup_driver():
+    """Set up and return a Chrome WebDriver instance."""
+    options = Options()
+    if HEADLESS_MODE:
+        options.add_argument("--headless")
+    options.add_argument("--no-sandbox")
+    options.add_argument("--disable-dev-shm-usage")
+    options.add_argument(
+        "user-agent=Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36")
+
+    try:
+        if CHROME_DRIVER_PATH:
+            service = Service(executable_path=CHROME_DRIVER_PATH)
+            driver = webdriver.Chrome(service=service, options=options)
+        else:
+            driver = webdriver.Chrome(options=options)
+        return driver
+    except WebDriverException as e:
+        print(f"Error setting up WebDriver: {e}")
+        print("Please ensure ChromeDriver is installed and accessible.")
+        return None
+
+
+def scrape_top_250_movies():
+    """
+    Scrape the IMDb Top 250 movies list and return a list of dictionaries
+    containing movie information.
+    """
+    driver = setup_driver()
+    if not driver:
+        return []
+
+    movies = []
+    try:
+        print("Fetching top 250 movies from IMDb...")
+        driver.get("https://www.imdb.com/chart/top/")
+
+        # Wait for the movie list to load
+        wait = WebDriverWait(driver, SELENIUM_TIMEOUT)
+        wait.until(EC.presence_of_element_located((By.CLASS_NAME, 'ipc-metadata-list-summary-item')))
+
+        # Get page source and parse with BeautifulSoup
+        soup = BeautifulSoup(driver.page_source, 'html.parser')
+
+        # Find all movie items
+        movie_items = soup.find_all('li', class_='ipc-metadata-list-summary-item')
+
+        for item in movie_items:
+            title_element = item.find('h3', class_='ipc-title__text')
+            if title_element:
+                # Extract rank and title
+                title_text = title_element.text.strip()
+                rank_match = re.match(r'(\d+)\.\s*(.*)', title_text)
+                if rank_match:
+                    rank = rank_match.group(1)
+                    title = rank_match.group(2)
+                else:
+                    rank = None
+                    title = title_text
+
+                # Extract URL and movie ID
+                link_element = item.find('a', class_='ipc-title-link-wrapper')
+                if link_element and link_element.has_attr('href'):
+                    url = "https://www.imdb.com" + link_element['href']
+                    # Extract movie ID from URL
+                    movie_id = link_element['href'].split('/')[2] if len(link_element['href'].split('/')) > 2 else None
+                else:
+                    url = None
+                    movie_id = None
+
+                # Extract year
+                metadata_div = item.find('div', class_='cli-title-metadata')
+                year = None
+                if metadata_div:
+                    first_span = metadata_div.find('span')
+                    if first_span:
+                        year_text = first_span.text.strip()
+                        if year_text.isdigit() and len(year_text) == 4:
+                            year = year_text
+
+                # Extract rating and clean it
+                rating_element = item.find('span', class_='ipc-rating-star')
+                rating_text = rating_element.text.strip() if rating_element else None
+                # Extract just the numeric part of the rating (e.g., "9.3" from "9.3 (2.8M)")
+                rating = None
+                if rating_text:
+                    rating_match = re.match(r'([0-9.]+)', rating_text)
+                    if rating_match:
+                        rating = rating_match.group(1)
+
+                movies.append({
+                    'rank': rank,
+                    'title': title,
+                    'year': year,
+                    'rating': rating,
+                    'url': url,
+                    'movie_id': movie_id
+                })
+
+        print(f"Successfully fetched {len(movies)} movies from IMDb's top 250 list.")
+        return movies
+
+    except TimeoutException:
+        print("Timed out waiting for IMDb top 250 page to load.")
+        return []
+    except Exception as e:
+        print(f"An error occurred while fetching top 250 movies: {e}")
+        return []
+    finally:
+        driver.quit()
+
+
+def update_csv(movies):
+    """
+    Updates the CSV file with the latest scraped data.
+    """
+    # Get current date
+    current_date = datetime.now().strftime('%Y-%m-%d')
+
+    # Check if file exists
+    file_exists = os.path.isfile(CSV_FILE)
+
+    # Create a list of headers
+    headers = ['date', 'rank', 'title', 'year', 'rating', 'movie_id']
+
+    try:
+        # Open the file in append mode
+        with open(CSV_FILE, 'a', newline='', encoding='utf-8') as file:
+            writer = csv.DictWriter(file, fieldnames=headers)
+
+            # Write headers if file doesn't exist
+            if not file_exists:
+                writer.writeheader()
+
+            # Write movie data
+            for movie in movies:
+                writer.writerow({
+                    'date': current_date,
+                    'rank': movie['rank'],
+                    'title': movie['title'],
+                    'year': movie['year'],
+                    'rating': movie['rating'],
+                    'movie_id': movie['movie_id']
+                })
+
+        print(f"Data for {current_date} has been added to {CSV_FILE}")
+        return True
+    except PermissionError:
+        print(f"Permission denied: Cannot write to {CSV_FILE}")
+        print("Possible solutions:")
+        print("1. Close the file if it's open in another program (like Excel)")
+        print("2. Check if the file is set to read-only")
+        print("3. Run the script with administrator privileges")
+
+        # Try to create a backup file with a timestamp
+        backup_file = f"imdb_top250_history_backup_{datetime.now().strftime('%Y%m%d_%H%M%S')}.csv"
+        try:
+            with open(backup_file, 'w', newline='', encoding='utf-8') as file:
+                writer = csv.DictWriter(file, fieldnames=headers)
+                writer.writeheader()
+
+                # Write movie data
+                for movie in movies:
+                    writer.writerow({
+                        'date': current_date,
+                        'rank': movie['rank'],
+                        'title': movie['title'],
+                        'year': movie['year'],
+                        'rating': movie['rating'],
+                        'movie_id': movie['movie_id']
+                    })
+
+            print(f"Created backup file: {backup_file}")
+            return False
+        except Exception as e:
+            print(f"Failed to create backup file: {e}")
+            return False
+    except Exception as e:
+        print(f"Error updating CSV: {e}")
+        return False
+
+
+def visualize_ratings(movies_data=None):
+    """
+    Creates visualizations of rating trends from the historical data.
+    If movies_data is provided, it will use that data directly instead of reading from CSV.
+    """
+    # Try to read from CSV first, unless movies_data is provided
+    df = None
+    if movies_data is not None:
+        # Convert the movies_data list to a DataFrame
+        df = pd.DataFrame(movies_data)
+    else:
+        try:
+            df = pd.read_csv(CSV_FILE)
+        except FileNotFoundError:
+            print("CSV file not found and no movies data provided.")
+            return
+        except Exception as e:
+            print(f"Error reading CSV file: {e}")
+            return
+
+    # Convert date column to datetime
+    df['date'] = pd.to_datetime(df['date'])
+
+    # Convert rating to float, handling any errors
+    df['rating'] = pd.to_numeric(df['rating'], errors='coerce')
+
+    # Remove rows with NaN ratings
+    df = df.dropna(subset=['rating'])
+
+    if df.empty:
+        print("No valid rating data found.")
+        return
+
+    # Get the latest date
+    latest_date = df['date'].max().strftime('%Y-%m-%d')
+
+    # Create a directory for visualizations if it doesn't exist
+    if not os.path.exists(VISUALIZATION_DIR):
+        os.makedirs(VISUALIZATION_DIR)
+
+    # Visualization 1: Top 10 movies rating trends
+    plt.figure(figsize=(12, 8))
+
+    # Get top 10 movies from the latest date
+    latest_df = df[df['date'] == latest_date].sort_values('rank').head(10)
+    top_10_ids = latest_df['movie_id'].tolist()
+
+    # Filter data for these movies
+    top_10_df = df[df['movie_id'].isin(top_10_ids)].copy()
+
+    # Convert rank to numeric using .loc to avoid SettingWithCopyWarning
+    top_10_df.loc[:, 'rank'] = pd.to_numeric(top_10_df['rank'], errors='coerce')
+
+    # Plot rating trends for top 10 movies
+    for movie_id in top_10_ids:
+        movie_data = top_10_df[top_10_df['movie_id'] == movie_id].sort_values('date')
+        if not movie_data.empty and not movie_data['rating'].isna().all():
+            title = movie_data['title'].iloc[0]
+            plt.plot(movie_data['date'], movie_data['rating'], marker='o', label=title)
+
+    plt.title('Rating Trends for Top 10 IMDb Movies')
+    plt.xlabel('Date')
+    plt.ylabel('Rating')
+    plt.xticks(rotation=45)
+    plt.grid(True)
+    plt.legend(bbox_to_anchor=(1.05, 1), loc='upper left')
+    plt.tight_layout()
+    plt.savefig(f'{VISUALIZATION_DIR}/top_10_rating_trends_{latest_date}.png')
+    plt.close()
+
+    # Visualization 2: Rank changes for top 10 movies
+    plt.figure(figsize=(12, 8))
+
+    # Plot rank changes for top 10 movies
+    for movie_id in top_10_ids:
+        movie_data = top_10_df[top_10_df['movie_id'] == movie_id].sort_values('date')
+        if not movie_data.empty and not movie_data['rank'].isna().all():
+            title = movie_data['title'].iloc[0]
+            plt.plot(movie_data['date'], movie_data['rank'], marker='o', label=title)
+
+    plt.title('Rank Changes for Top 10 IMDb Movies')
+    plt.xlabel('Date')
+    plt.ylabel('Rank')
+    plt.gca().invert_yaxis()  # Invert y-axis so rank 1 is at the top
+    plt.xticks(rotation=45)
+    plt.grid(True)
+    plt.legend(bbox_to_anchor=(1.05, 1), loc='upper left')
+    plt.tight_layout()
+    plt.savefig(f'{VISUALIZATION_DIR}/top_10_rank_changes_{latest_date}.png')
+    plt.close()
+
+    # Visualization 3: Rating distribution
+    plt.figure(figsize=(10, 6))
+
+    # Get ratings from the latest date
+    latest_ratings = df[df['date'] == latest_date]['rating']
+
+    # Check if we have valid ratings
+    if not latest_ratings.empty and not latest_ratings.isna().all():
+        plt.hist(latest_ratings, bins=20, edgecolor='black')
+        plt.title(f'Distribution of IMDb Top 250 Ratings ({latest_date})')
+        plt.xlabel('Rating')
+        plt.ylabel('Count')
+        plt.grid(True, alpha=0.3)
+        plt.tight_layout()
+        plt.savefig(f'{VISUALIZATION_DIR}/rating_distribution_{latest_date}.png')
+    else:
+        print("No valid rating data available for distribution plot.")
+
+    plt.close()
+
+    # Visualization 4: Average rating over time
+    plt.figure(figsize=(10, 6))
+
+    # Calculate average rating for each date
+    avg_ratings = df.groupby('date')['rating'].mean()
+
+    if not avg_ratings.empty:
+        plt.plot(avg_ratings.index, avg_ratings.values, marker='o')
+        plt.title('Average IMDb Top 250 Rating Over Time')
+        plt.xlabel('Date')
+        plt.ylabel('Average Rating')
+        plt.xticks(rotation=45)
+        plt.grid(True)
+        plt.tight_layout()
+        plt.savefig(f'{VISUALIZATION_DIR}/average_rating_over_time_{latest_date}.png')
+    else:
+        print("No valid rating data available for average rating plot.")
+
+    plt.close()
+
+    print(f"Visualizations saved to '{VISUALIZATION_DIR}' directory for {latest_date}")
+
+
+def run_scraper():
+    """
+    Main function to run the scraper and update the data.
+    """
+    print(f"Starting IMDb Top 250 scraper at {datetime.now()}")
+
+    # Scrape the data
+    movies = scrape_top_250_movies()
+
+    if movies:
+        # Try to update CSV
+        csv_updated = update_csv(movies)
+
+        # Create visualizations - use the scraped data directly if CSV update failed
+        if csv_updated:
+            visualize_ratings()
+        else:
+            print("Creating visualizations using scraped data (CSV update failed)...")
+            visualize_ratings(movies)
+
+        print(f"Scraping completed at {datetime.now()}")
+    else:
+        print("No movies data scraped. Please check the scraper.")
+
+
+def schedule_scraper():
+    """
+    Schedules the scraper to run daily at a specific time.
+    """
+    # Schedule the scraper to run daily at 9:00 AM
+    schedule.every().day.at("09:00").do(run_scraper)
+
+    print("Scheduler started. The scraper will run daily at 9:00 AM.")
+
+    # Keep the script running
+    while True:
+        schedule.run_pending()
+        time.sleep(60)  # Check every minute if a scheduled task is due
+
+
+def main():
+    # Check if the user wants to run the scraper immediately, schedule it, or just visualize
+    import sys
+
+    if len(sys.argv) > 1:
+        if sys.argv[1] == "schedule":
+            # Run the scheduler
+            schedule_scraper()
+        elif sys.argv[1] == "scrape":
+            # Run the scraper immediately
+            run_scraper()
+        elif sys.argv[1] == "visualize":
+            # Only create visualizations from existing data
+            visualize_ratings()
+        else:
+            print("Usage: python script.py [scrape|schedule|visualize]")
+            print("  scrape: Run the scraper immediately")
+            print("  schedule: Schedule the scraper to run daily at 9:00 AM")
+            print("  visualize: Create visualizations from existing data")
+    else:
+        # Default to running the scraper immediately
+        run_scraper()
+
+
+if __name__ == "__main__":
+    main()
